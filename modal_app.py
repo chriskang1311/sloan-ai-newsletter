@@ -92,10 +92,35 @@ newsletter_image = (
 # Reference to the Modal secrets (configure at modal.com/secrets)
 newsletter_secrets = modal.Secret.from_name("newsletter-secrets")
 
+# Persistent Volume holding a public web copy of the newest issue (shown on
+# christopher-kang.com). Unlike the Dict above, Volume files never expire.
+site_volume = modal.Volume.from_name("newsletter-site", create_if_missing=True)
+SITE_DIR = "/site"
+SITE_FILE = f"{SITE_DIR}/latest.html"
+
+
+def _web_copy(html_body: str) -> str:
+    """The issue as it should appear on the web: no email-only unsubscribe line."""
+    return re.sub(
+        r'<p[^>]*>\s*To unsubscribe, reply to this email[^<]*</p>',
+        "",
+        html_body,
+        flags=re.IGNORECASE,
+    )
+
+
+def publish_web_copy(html_body: str) -> None:
+    """Save the newest issue to the site Volume. Must run inside a function that mounts it."""
+    os.makedirs(SITE_DIR, exist_ok=True)
+    with open(SITE_FILE, "w", encoding="utf-8") as f:
+        f.write(_web_copy(html_body))
+    site_volume.commit()
+
 
 @app.function(
     image=newsletter_image,
     secrets=[newsletter_secrets],
+    volumes={SITE_DIR: site_volume},
     schedule=modal.Cron("0 13 * * 3"),  # Wednesday 13:00 UTC = 8:00am EST
     timeout=300,  # 5 minutes — plenty for scrape + Claude + send
     retries=modal.Retries(max_retries=1, backoff_coefficient=1.0, initial_delay=30.0),
@@ -191,6 +216,14 @@ def generate_and_preview() -> None:
         "articles": articles,  # Preserved so a feedback re-run can reuse the same article pool
     }
     print("      Cached successfully.", flush=True)
+
+    # Publish a clean web copy (no reviewer banner/buttons) for the personal website.
+    # A failure here must never block the reviewer preview.
+    try:
+        publish_web_copy(html_body)
+        print("      Web copy published.", flush=True)
+    except Exception as e:
+        print(f"      WARNING: web copy not published: {e}", flush=True)
 
     # Step 4: Build preview HTML with reviewer banner and send
     print("\n[4/4] Building preview and sending to reviewer...", flush=True)
@@ -601,6 +634,43 @@ def browser_preview(token: str = "") -> None:
         )
 
     return HTMLResponse(content=cached["html"])
+
+
+@app.function(
+    image=newsletter_image,
+    volumes={SITE_DIR: site_volume},
+    timeout=30,
+)
+@modal.fastapi_endpoint(method="GET")
+def latest_issue() -> None:
+    """
+    Public, read-only: the newest issue's web copy, embedded on christopher-kang.com.
+    Contains no tokens or approval links — only the newsletter body itself.
+    """
+    from fastapi.responses import HTMLResponse
+
+    site_volume.reload()
+    try:
+        with open(SITE_FILE, encoding="utf-8") as f:
+            html = f.read()
+    except FileNotFoundError:
+        return HTMLResponse(
+            content="No issue published yet.",
+            status_code=404,
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
+
+    return HTMLResponse(
+        content=html,
+        # The website fetches this from the browser, so allow cross-site reads.
+        headers={"Cache-Control": "public, max-age=900", "Access-Control-Allow-Origin": "*"},
+    )
+
+
+@app.function(image=newsletter_image, volumes={SITE_DIR: site_volume}, timeout=60)
+def seed_web_copy(html_body: str) -> None:
+    """One-off: publish a given issue's HTML (used to fill the page before the next Wednesday run)."""
+    publish_web_copy(html_body)
 
 
 @app.local_entrypoint()

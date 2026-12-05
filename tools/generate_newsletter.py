@@ -154,6 +154,46 @@ def _format_articles_for_prompt(articles: list) -> str:
     return "\n\n".join(lines)
 
 
+def _company_key(name) -> str:
+    """Normalizes a company name so 'NVIDIA', 'Nvidia Corp.' and 'nvidia' match."""
+    key = re.sub(r"[^a-z0-9 ]", "", str(name or "").lower())
+    key = re.sub(r"\b(inc|corp|corporation|co|ltd|llc|the)\b", "", key)
+    return " ".join(key.split())
+
+
+def _unique_company_indices(picks: list, n: int) -> list:
+    """Valid article indices from [{index, company}], keeping only the first pick per company."""
+    seen, out = set(), []
+    for p in picks:
+        if not isinstance(p, dict):
+            continue
+        i, key = p.get("index"), _company_key(p.get("company"))
+        if not isinstance(i, int) or not 0 <= i < n or i in out:
+            continue
+        if key and key in seen:
+            print(f"      Dropped article {i}: second story about '{p.get('company')}'.", flush=True)
+            continue
+        if key:
+            seen.add(key)
+        out.append(i)
+    return out
+
+
+def _repeated_companies(parsed: dict, n: int) -> list:
+    """[(section, company)] for every company that appears twice within one section."""
+    repeats = []
+    for section in ("gossip", "builders"):
+        seen = set()
+        for p in parsed.get(section, []):
+            if not isinstance(p, dict) or not isinstance(p.get("index"), int) or not 0 <= p["index"] < n:
+                continue
+            key = _company_key(p.get("company"))
+            if key and key in seen:
+                repeats.append((section, p.get("company")))
+            seen.add(key)
+    return repeats
+
+
 def categorize_and_select_articles(client, articles: list, persona: str = NEWSLETTER_PERSONA) -> tuple:
     """
     Assigns articles to gossip vs builders sections.
@@ -178,13 +218,15 @@ Select the best articles for two newsletter sections:
    and open-source releases from young startups.
    CRITICAL: Do NOT select Series C or later rounds, IPOs, or news about established tech
    companies (Google, Microsoft, Meta, Apple, Amazon, OpenAI, Anthropic, etc.). If you are
-   unsure about funding stage, exclude the article. Leave builders_indices shorter than 3
+   unsure about funding stage, exclude the article. Leave the builders list shorter than 3
    rather than include an ineligible article.
 
 Rules:
 - Select exactly 3 articles per section (the 3 strongest, most MBA-relevant)
 - Each article can only appear in ONE section
 - No two selected articles across EITHER section may cover the same event or announcement — even if they come from different sources. If multiple articles report on the same story (e.g., two articles about the same funding round or the same model release), pick only the single best one
+- Within EACH section, every article must be primarily about a DIFFERENT company. Three different Nvidia stories in one section is NOT allowed, even if they are different events — pick the single best story about that company and fill the other slots with other companies
+- For each selected article, name the one company it is primarily about (e.g. "Nvidia", "OpenAI"). Use the company's common short name, spelled the same way every time. If the story is not about one company, describe its subject in 1-3 words (e.g. "AI regulation")
 - Skip articles that are not clearly about AI/tech — no sports, entertainment, or off-topic pieces
 - Prioritize recency, newsworthiness, and business relevance for an MBA audience
 - Maximize diversity of topics across your final 6 selections
@@ -192,8 +234,16 @@ Rules:
 
 Return JSON in this exact format:
 {{
-  "gossip_indices": [0, 3, 7],
-  "builders_indices": [1, 4, 5]
+  "gossip": [
+    {{"index": 0, "company": "Nvidia"}},
+    {{"index": 3, "company": "OpenAI"}},
+    {{"index": 7, "company": "Meta"}}
+  ],
+  "builders": [
+    {{"index": 1, "company": "Acme AI"}},
+    {{"index": 4, "company": "Foo Labs"}},
+    {{"index": 5, "company": "Bar Robotics"}}
+  ]
 }}
 
 Articles:
@@ -202,18 +252,40 @@ Articles:
     raw = _call_claude_with_retry(client, persona, user_prompt)
     parsed = _parse_json_response(raw, user_prompt, client, persona)
 
-    gossip_indices = parsed.get("gossip_indices", [])
-    builders_indices = parsed.get("builders_indices", [])
+    # Hard check: no section may feature the same company twice. If it does, ask
+    # Claude once to swap in other articles; anything still duplicated is dropped.
+    repeats = _repeated_companies(parsed, n)
+    if repeats:
+        print(f"      Same company twice in a section ({repeats}); asking for replacements.", flush=True)
+        fix_prompt = (
+            user_prompt
+            + "\n\nYour previous answer was:\n"
+            + json.dumps({k: parsed.get(k, []) for k in ("gossip", "builders")})
+            + "\n\nIt breaks the one-company-per-section rule: "
+            + "; ".join(f"{sec} has more than one article about {co}" for sec, co in repeats)
+            + ". Keep the single best article for each repeated company and replace the others "
+            "with articles about different companies. Return the full JSON again."
+        )
+        raw = _call_claude_with_retry(client, persona, fix_prompt)
+        parsed = _parse_json_response(raw, fix_prompt, client, persona)
 
-    gossip_articles = [articles[i] for i in gossip_indices if 0 <= i < len(articles)]
-    builders_articles = [articles[i] for i in builders_indices if 0 <= i < len(articles)]
+    gossip_indices = _unique_company_indices(parsed.get("gossip", []), n)
+    builders_indices = _unique_company_indices(parsed.get("builders", []), n)
 
-    if len(gossip_articles) < 2:
-        print("WARNING: Fewer than 2 gossip articles selected. Using first 3 as fallback.", flush=True)
+    gossip_articles = [articles[i] for i in gossip_indices]
+    builders_articles = [articles[i] for i in builders_indices]
+
+    # A short section beats a repeated company, so the blind fallback (which can't
+    # check companies) is only used when Claude returned nothing usable at all.
+    if not gossip_articles:
+        print("WARNING: No gossip articles selected. Using first 3 as fallback.", flush=True)
         gossip_articles = articles[:3]
-    if len(builders_articles) < 2:
-        print("WARNING: Fewer than 2 builders articles selected. Using next 3 as fallback.", flush=True)
+    if not builders_articles:
+        print("WARNING: No builders articles selected. Using next 3 as fallback.", flush=True)
         builders_articles = articles[3:6]
+    if len(gossip_articles) < 3 or len(builders_articles) < 3:
+        print(f"      Note: sections have {len(gossip_articles)} gossip / "
+              f"{len(builders_articles)} builders stories this week.", flush=True)
 
     return gossip_articles, builders_articles
 
