@@ -51,7 +51,8 @@ def _load_logo_base64(logo_path: str = "ai_club_logo.jpg") -> str:
         return ""  # Falls back gracefully — no logo shown
 
 
-CLAUDE_MODEL = "claude-sonnet-4-5-20250929"
+# claude-sonnet-4-5-20250929 was retired on 2026-11-30; Sonnet 5.5 is the current Sonnet.
+CLAUDE_MODEL = "claude-sonnet-5-5"
 
 NEWSLETTER_PERSONA = """You are the sole author of "AI News for Sloanies," a weekly newsletter for MBA students at MIT Sloan School of Management.
 
@@ -101,13 +102,26 @@ def _call_claude_with_retry(client, system: str, user: str, max_retries: int = 3
     """Calls Claude and returns the text response with exponential backoff on rate limits."""
     for attempt in range(max_retries):
         try:
-            response = client.messages.create(
+            # Sonnet 5.5 thinks before answering, and thinking counts toward
+            # max_tokens, so leave plenty of room. If a safety check declines the
+            # request, "default" fallbacks let the API finish it on another model.
+            response = client.beta.messages.create(
                 model=CLAUDE_MODEL,
-                max_tokens=3000,
+                max_tokens=16000,
                 system=system,
                 messages=[{"role": "user", "content": user}],
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",
             )
-            return response.content[0].text
+            if response.stop_reason == "refusal":
+                raise RuntimeError("Claude declined the request (refusal), even after fallback.")
+            if response.stop_reason == "max_tokens":
+                print("  WARNING: Claude hit max_tokens; output may be cut off.", flush=True)
+            # The reply now starts with thinking blocks, so join only the text blocks.
+            text = "".join(b.text for b in response.content if b.type == "text")
+            if not text.strip():
+                raise RuntimeError("Claude returned no text.")
+            return text
         except Exception as e:
             err = str(e)
             if "529" in err or "rate" in err.lower() or "overloaded" in err.lower():
@@ -192,6 +206,56 @@ def _repeated_companies(parsed: dict, n: int) -> list:
                 repeats.append((section, p.get("company")))
             seen.add(key)
     return repeats
+
+
+BIG_TECH = "Google, Microsoft, Meta, Apple, Amazon, OpenAI, Anthropic, Nvidia, TSMC, xAI, Tesla, IBM, Oracle, Salesforce"
+
+
+def _select_builders_second_pass(client, articles: list, gossip_picks: list, persona: str) -> list:
+    """
+    Looser Builders selection for weeks with no Seed/A/B news: up to 3 stories about
+    AI startups or young companies at any stage, never big tech, one company each,
+    and no company or article already used in Gossip.
+    """
+    used = {p["index"] for p in gossip_picks}
+    gossip_companies = [str(p.get("company", "")) for p in gossip_picks]
+    blocked = {_company_key(c) for c in gossip_companies + BIG_TECH.split(", ")}
+    candidates = [(i, a) for i, a in enumerate(articles) if i not in used]
+    if not candidates:
+        return []
+
+    listing = "\n\n".join(
+        f"{i}. Title: {a['title']}\n   Source: {a['source']}\n   Description: {a.get('description', '')}"
+        for i, a in candidates
+    )
+    user_prompt = f"""This week there was no Seed/Series A/Series B startup news, so the
+"AI Builders: Startups You'll Pretend You Already Knew About" section needs a looser pick.
+
+From the articles below, choose UP TO 3 that are primarily about an AI startup or young,
+venture-backed AI company (any funding stage, product launch, or notable traction).
+
+Rules:
+- NEVER pick stories about big tech or established companies: {BIG_TECH}
+- NEVER pick stories mainly about these companies, already covered elsewhere in the issue: {", ".join(gossip_companies) or "none"}
+- Each pick must be about a DIFFERENT company
+- Skip anything that is not clearly about an AI company (policy, culture, crime, general tech)
+- Returning fewer than 3, or none, is better than including an article that breaks a rule
+
+Return JSON in this exact format (use the article numbers shown):
+{{"builders": [{{"index": 4, "company": "Acme AI"}}]}}
+
+Articles:
+{listing}"""
+
+    raw = _call_claude_with_retry(client, persona, user_prompt)
+    parsed = _parse_json_response(raw, user_prompt, client, persona)
+
+    picks = [
+        p for p in parsed.get("builders", [])
+        if isinstance(p, dict) and p.get("index") not in used
+        and _company_key(p.get("company")) not in blocked
+    ]
+    return [articles[i] for i in _unique_company_indices(picks, len(articles))[:3]]
 
 
 def categorize_and_select_articles(client, articles: list, persona: str = NEWSLETTER_PERSONA) -> tuple:
@@ -281,8 +345,15 @@ Articles:
         print("WARNING: No gossip articles selected. Using first 3 as fallback.", flush=True)
         gossip_articles = articles[:3]
     if not builders_articles:
-        print("WARNING: No builders articles selected. Using next 3 as fallback.", flush=True)
-        builders_articles = articles[3:6]
+        # No Seed/A/B news this week. Instead of grabbing articles blindly, ask
+        # Claude once more with a looser bar, still one company each and none
+        # already in Gossip. If that also finds nothing, the section is skipped.
+        print("      No early-stage startup news; running a second, looser Builders pass.", flush=True)
+        gossip_picks = [p for p in parsed.get("gossip", [])
+                        if isinstance(p, dict) and p.get("index") in gossip_indices]
+        builders_articles = _select_builders_second_pass(client, articles, gossip_picks, persona)
+        if not builders_articles:
+            print("      Second pass found nothing suitable; skipping the Builders section.", flush=True)
     if len(gossip_articles) < 3 or len(builders_articles) < 3:
         print(f"      Note: sections have {len(gossip_articles)} gossip / "
               f"{len(builders_articles)} builders stories this week.", flush=True)
@@ -468,6 +539,8 @@ def build_html_email(content: NewsletterContent, logo_data_uri: str = "") -> str
         </table>"""
 
     def _render_section(title: str, subtitle: str, accent_color: str, section: NewsletterSection) -> str:
+        if not section["stories"]:
+            return ""  # e.g. no Builders stories this week
         stories_html = "".join(
             _render_story(s, accent_color) for s in section["stories"]
         )
@@ -678,8 +751,12 @@ def generate_newsletter(
     print("Generating AI Gossip stories...", flush=True)
     gossip_section = generate_section_stories(client, "AI Gossip: Hot Takes & Hallucinations", gossip_articles, persona=effective_persona)
 
-    print("Generating AI Builders stories...", flush=True)
-    builders_section = generate_section_stories(client, "AI Builders: Startups You'll Pretend You Already Knew About", builders_articles, persona=effective_persona)
+    if builders_articles:
+        print("Generating AI Builders stories...", flush=True)
+        builders_section = generate_section_stories(client, "AI Builders: Startups You'll Pretend You Already Knew About", builders_articles, persona=effective_persona)
+    else:
+        print("No Builders stories this week; section omitted.", flush=True)
+        builders_section = NewsletterSection(stories=[])
 
     print("Generating subject line and opening...", flush=True)
     subject_line, greeting_finish, story_teasers = generate_opening_and_subject(

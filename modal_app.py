@@ -76,7 +76,7 @@ newsletter_cache = modal.Dict.from_name("newsletter-cache", create_if_missing=Tr
 newsletter_image = (
     modal.Image.debian_slim(python_version="3.11")
     .pip_install([
-        "anthropic>=0.40.0",
+        "anthropic==2.17.0",       # Needs a recent SDK for Sonnet 5.5 refusal fallbacks
         "requests>=2.31.0",
         "feedparser>=6.0.11",
         "python-dateutil>=2.9.0",

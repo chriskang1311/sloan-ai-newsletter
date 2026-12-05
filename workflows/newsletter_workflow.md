@@ -180,7 +180,7 @@ modal run modal_app.py
 ## Known Constraints
 
 - **NewsAPI free tier**: 100 requests/day, articles up to 30 days old. We use 1 request per run.
-- **Claude model**: Using `claude-sonnet-4-5-20250929`. Good balance of quality and cost (~$0.10-0.20/run).
+- **Claude model**: Using `claude-sonnet-5-5` (switched 2026-12-05 after `claude-sonnet-4-5-20250929` was retired on 2026-11-30, which made the Dec 2 run fail). Thinking is on by default, so `max_tokens` is 16000 and only text blocks are read from the reply. Server-side refusal fallback is enabled (`fallbacks="default"`).
 - **Cron timing**: `0 13 * * 3` = Wednesday 1pm UTC = 8am EST. During EDT (summer), this is 9am ET. Adjust to `0 12 * * 3` if you want strict 8am EDT year-round.
 - **Gmail OAuth**: The refresh token does not expire unless you revoke access or the app is inactive for 6 months.
 - **RSS feed reliability**: VentureBeat and Wired feeds sometimes return empty; NewsAPI compensates.
