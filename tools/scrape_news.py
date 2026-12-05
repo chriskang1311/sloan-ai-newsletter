@@ -50,6 +50,32 @@ RSS_FEEDS = [
     "https://www.wired.com/feed/rss",
 ]
 
+# Startup-funding sources for the AI Builders section. The general feeds above are
+# mostly big-tech news, so without these the Builders section often had nothing.
+# (Checked 2026-12-05; FinSMEs, Axios Pro Deals and EU-Startups block automated access.)
+STARTUP_FEEDS = [
+    "https://news.crunchbase.com/feed/",
+    "https://techcrunch.com/category/startups/feed/",
+    "https://techcrunch.com/category/venture/feed/",
+    "https://www.geekwire.com/startups/feed/",
+    "https://tech.eu/feed/",
+]
+
+# How many of the article slots are reserved for startup-funding stories, so they
+# aren't crowded out by the week's big-tech headlines when trimming to the newest.
+STARTUP_SLOTS = 10
+
+_AI_PATTERN = re.compile(
+    r"\b(AI|A\.I\.|artificial intelligence|machine learning|LLMs?|generative|"
+    r"agents?|agentic|GPT|foundation models?|copilots?|neural|robotics)\b",
+    re.IGNORECASE,
+)
+_STARTUP_PATTERN = re.compile(
+    r"\b(raises?|raised|raising|pre-seed|seed|series [ab]|funding round|funding|"
+    r"backed|emerges? from stealth|out of stealth|launch(es|ed)?)\b",
+    re.IGNORECASE,
+)
+
 # NewsAPI query — restricted to AI-focused publications via domains param
 NEWSAPI_QUERY = (
     '"artificial intelligence" OR "machine learning" OR "generative AI" OR '
@@ -353,6 +379,25 @@ def _deduplicate(articles: list[Article]) -> list[Article]:
     return unique
 
 
+def fetch_startup_articles(lookback_days: int = 6) -> list[Article]:
+    """
+    Early-stage AI startup stories from the startup-funding feeds: kept only if they
+    mention AI and a funding/launch signal, and don't look late-stage (Series C+, IPO).
+    Claude still makes the final call on funding stage.
+    """
+    raw = fetch_rss_articles(STARTUP_FEEDS, max_per_feed=30, lookback_days=lookback_days)
+    kept = []
+    for a in raw:
+        text = f"{a.title} {a.description}"
+        if not _AI_PATTERN.search(text) or not _STARTUP_PATTERN.search(text):
+            continue
+        if any(term in text.lower() for term in BUILDERS_LATE_STAGE_TERMS):
+            continue
+        a.category_hint = "builders"
+        kept.append(a)
+    return kept
+
+
 def scrape_news(
     newsapi_key: str,
     target_article_count: int = 30,
@@ -380,8 +425,12 @@ def scrape_news(
     rss_articles = fetch_rss_articles(RSS_FEEDS, max_per_feed=8, lookback_days=lookback_days)
     print(f"  RSS feeds: {len(rss_articles)} articles", flush=True)
 
-    # Combine: NewsAPI first (generally higher quality), then RSS
-    combined = newsapi_articles + rss_articles
+    print("Fetching early-stage AI startup stories...", flush=True)
+    startup_articles = fetch_startup_articles(lookback_days=lookback_days)
+    print(f"  Startup feeds: {len(startup_articles)} AI funding/launch stories", flush=True)
+
+    # Combine: NewsAPI first (generally higher quality), then RSS, then startup feeds
+    combined = newsapi_articles + rss_articles + startup_articles
 
     # Deduplicate
     unique = _deduplicate(combined)
@@ -390,8 +439,14 @@ def scrape_news(
     # Sort by published_at descending
     unique.sort(key=lambda a: a.published_at, reverse=True)
 
-    # Trim to target count
-    result = unique[:target_article_count]
+    # Trim to target count, reserving up to STARTUP_SLOTS places for startup stories
+    # so the newest big-tech headlines can't push them all out.
+    startup_urls = {_strip_utm(a.url) for a in startup_articles}
+    reserved = [a for a in unique if _strip_utm(a.url) in startup_urls][:STARTUP_SLOTS]
+    reserved_ids = {id(a) for a in reserved}
+    rest = [a for a in unique if id(a) not in reserved_ids][: max(target_article_count - len(reserved), 0)]
+    result = sorted(reserved + rest, key=lambda a: a.published_at, reverse=True)
+    print(f"  Kept {len(result)} articles ({len(reserved)} reserved for startup stories)", flush=True)
 
     if len(result) < 6:
         raise ValueError(
